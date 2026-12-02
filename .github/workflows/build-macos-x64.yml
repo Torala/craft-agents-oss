@@ -10,6 +10,9 @@ concurrency:
   group: build-macos-x64-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: write  # publish the built DMG/ZIP to a GitHub Release
+
 jobs:
   build-macos-x64:
     runs-on: macos-latest  # arm64 runner; cross-compile x64 via electron-builder --x64
@@ -186,6 +189,26 @@ jobs:
         # at the default ~2GB V8 heap on macos-latest runners.
         run: bun run electron:build
 
+      - name: Restrict mac targets to x64
+        # Upstream electron-builder.yml lists only arm64 under mac.target. The CLI
+        # `--x64` flag *adds* x64 to that list instead of replacing it, so both
+        # architectures get packaged (wasting ~5 min). Rewrite the arch list.
+        # Non-fatal: if the upstream file shape changes, fall back to both arches.
+        run: |
+          python3 - <<'PY' || echo "WARN: could not rewrite mac targets — building both arches"
+          p = "apps/electron/electron-builder.yml"
+          s = open(p, encoding="utf-8").read()
+          start = s.index("\n  target:\n")
+          end = s.index("  hardenedRuntime:", start)
+          block = s[start:end]
+          if "- arm64" in block:
+              s = s[:start] + block.replace("- arm64", "- x64") + s[end:]
+              open(p, "w", encoding="utf-8").write(s)
+              print("mac targets rewritten to x64-only")
+          else:
+              print("mac targets already x64-only")
+          PY
+
       - name: Package with electron-builder
         run: |
           cd apps/electron
@@ -225,3 +248,23 @@ jobs:
           name: Craft-Agents-x64-zip
           path: apps/electron/release/Craft-Agents-x64.zip
           if-no-files-found: warn
+
+      - name: Publish to GitHub Release
+        # Actions artifacts are served from Azure Blob, which crawls at single-digit
+        # KB/s on some networks. Release assets come from a CDN that mirrors such as
+        # gh-proxy.com proxy at 20+ MB/s — that is the download path actually used.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # NB: tag must NOT start with "v" — that would match the `push: tags: v*`
+          # trigger above and re-trigger this workflow in a loop.
+          TAG="x64-v$(jq -r .version apps/electron/package.json)"
+          echo "Publishing to release $TAG"
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" \
+              --title "Craft Agents $TAG (Intel)" \
+              --notes "Unsigned Intel (x64) macOS build of craft-agents-oss @ ${{ github.sha }}"
+          gh release upload "$TAG" \
+            apps/electron/release/Craft-Agents-x64.dmg \
+            apps/electron/release/Craft-Agents-x64.zip \
+            --clobber
