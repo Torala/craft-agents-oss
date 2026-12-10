@@ -24,7 +24,9 @@ name: Build macOS x64 (Intel)
 #      （pdf/docx/xlsx/pptx/markitdown/img/ical）会抛
 #      "Python runtime unavailable in packaged app"。
 #
-#   3) 交叉架构：runner 是 arm64，SDK 原生二进制 / bun / uv 都要显式取 x64 版本。
+#   3) 交叉架构：默认在 macos-15-intel（x86_64）上原生构建，什么都不用换；
+#      但 workflow_dispatch 仍可选 macos-latest（arm64）交叉打包，
+#      此时 SDK 原生二进制 / bun / uv / ripgrep 都要显式取 x64 版本（下面都做了）。
 #
 #   4) ripgrep 同样要跨架构取 x64 —— @vscode/ripgrep 的 postinstall 按 npm_config_arch
 #      选平台，arm64 runner 上 `bun install` 装出来的 bin/rg 是 arm64。
@@ -39,6 +41,14 @@ on:
         description: "已有同版本 Release 时也强制重新构建"
         type: boolean
         default: true
+      runner:
+        description: "构建机（默认 Intel 原生；arm64 那批 runner 经常排队 15 分钟以上被取消）"
+        type: choice
+        default: macos-15-intel
+        options:
+          - macos-15-intel
+          - macos-26-intel
+          - macos-latest
   push:
     tags:
       - 'v*'
@@ -53,7 +63,11 @@ concurrency:
 
 jobs:
   build-macos-x64:
-    runs-on: macos-latest  # arm64 runner；用 electron-builder --x64 交叉打包
+    # 默认 macos-15-intel（x86_64 原生构建，4C/14G，不拥堵）。
+    # macos-latest 现在是 arm64，容量经常吃紧：实测排队 15 分钟拿不到机器，
+    # job 会被直接取消（"The job was not acquired by Runner of type hosted"）。
+    # 选 arm64 时下面所有"跨架构取 x64"的步骤依然有效（SDK 二进制 / rg 会显式取 x64）。
+    runs-on: ${{ github.event.inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 90
     env:
       # macos-latest 默认 V8 堆 ~2GB，vite renderer 构建会 OOM
