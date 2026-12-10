@@ -25,6 +25,11 @@ name: Build macOS x64 (Intel)
 #      "Python runtime unavailable in packaged app"。
 #
 #   3) 交叉架构：runner 是 arm64，SDK 原生二进制 / bun / uv 都要显式取 x64 版本。
+#
+#   4) ripgrep 同样要跨架构取 x64 —— @vscode/ripgrep 的 postinstall 按 npm_config_arch
+#      选平台，arm64 runner 上 `bun install` 装出来的 bin/rg 是 arm64。
+#      不覆盖的后果：Intel Mac 上搜索会话内容时 spawn rg 直接 Exec format error
+#      （v0.16.2 的 Intel 版实测就是 arm64 rg，已解包确认）。
 # ============================================================
 
 on:
@@ -239,6 +244,52 @@ jobs:
 
           echo "=== SDK preparation complete ==="
 
+      # ============================================================
+      # 关键修复 3：ripgrep 换成 x86_64
+      # @vscode/ripgrep 的 postinstall 用 `npm_config_arch || os.arch()` 选目标，
+      # 在 arm64 runner 上装出来的 bin/rg 是 arm64，Intel Mac 上一跑就
+      # "Exec format error"（搜索功能全废）。这里按它自己声明的版本号，
+      # 从 microsoft/ripgrep-prebuilt 取 x86_64-apple-darwin 覆盖 bin/rg。
+      # ============================================================
+      - name: Install x64 ripgrep binary
+        run: |
+          set -euo pipefail
+          RG_DIR="apps/electron/node_modules/@vscode/ripgrep"
+          if [ ! -d "$RG_DIR" ]; then
+            echo "::error::$RG_DIR not found — 上一步没有拷 ripgrep"
+            exit 1
+          fi
+
+          RG_VER=$(grep -oE "^const VERSION = 'v[^']+'" "$RG_DIR/lib/postinstall.js" 2>/dev/null \
+                    | head -1 | sed "s/.*'\(v[^']*\)'.*/\1/")
+          if [ -z "$RG_VER" ]; then
+            echo "::warning::读不到 postinstall 版本号，回退 v15.0.1"
+            RG_VER="v15.0.1"
+          fi
+          ASSET="ripgrep-${RG_VER}-x86_64-apple-darwin.tar.gz"
+          URL="https://github.com/microsoft/ripgrep-prebuilt/releases/download/${RG_VER}/${ASSET}"
+
+          echo "=== Downloading ${ASSET} ==="
+          TEMP_DIR=$(mktemp -d)
+          curl -fSL --retry 3 "$URL" -o "$TEMP_DIR/rg.tar.gz"
+          tar -xzf "$TEMP_DIR/rg.tar.gz" -C "$TEMP_DIR"
+          if [ ! -f "$TEMP_DIR/rg" ]; then
+            echo "::error::压缩包里没有 rg"
+            ls -la "$TEMP_DIR" || true
+            exit 1
+          fi
+
+          mkdir -p "$RG_DIR/bin"
+          install -m 755 "$TEMP_DIR/rg" "$RG_DIR/bin/rg"
+          rm -rf "$TEMP_DIR"
+
+          ARCHS=$(lipo -archs "$RG_DIR/bin/rg")
+          echo "  rg: $(ls -lh "$RG_DIR/bin/rg" | awk '{print $5}')  arch=$ARCHS"
+          case "$ARCHS" in
+            *x86_64*) ;;
+            *) echo "::error::rg 不是 x86_64（$ARCHS）"; exit 1 ;;
+          esac
+
       # ------------------------------------------------------------
       # 应用构建
       # ------------------------------------------------------------
@@ -352,7 +403,9 @@ jobs:
           for bin in "$APP/Contents/MacOS/Craft Agents" \
                      "$RES/vendor/bun/bun" \
                      "$RES/resources/bin/darwin-x64/uv" \
-                     "$RES/node_modules/@anthropic-ai/claude-agent-sdk-binary/claude"; do
+                     "$RES/node_modules/@anthropic-ai/claude-agent-sdk-binary/claude" \
+                     "$RES/node_modules/@vscode/ripgrep/bin/rg" \
+                     "$RES/node_modules/selection-hook/prebuilds/darwin-x64/selection-hook.node"; do
             if [ -f "$bin" ]; then
               ARCHS=$(lipo -archs "$bin" 2>/dev/null || echo "?")
               echo "  $(basename "$bin"): $ARCHS"
