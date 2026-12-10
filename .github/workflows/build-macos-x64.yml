@@ -1,105 +1,181 @@
 name: Build macOS x64 (Intel)
 
+# ============================================================
+# 上游 craft-ai-agents/craft-agents-oss 自 v0.10.1 起不再发布 macOS x64，
+# 本 workflow 在 fork 上补出 Intel 版 dmg / zip，并发布到本仓库 Release。
+#
+# 触发：
+#   workflow_dispatch —— 手动构建（默认 force=true，已有同版本 Release 也重建）
+#   push tag v*       —— 打 tag 触发
+#
+# ⚠️ 与上游 build-dmg.sh 的三处**必须保留**的差异（少了任何一条，Intel 版都跑不起来）：
+#
+#   1) Pi 子进程必须拷进 apps/electron/resources/pi-agent-server/
+#      上游这一步在未开源的 scripts/build.ts → copyPiAgentServer() 里，
+#      而 `bun run electron:build` 只会把 bundle 产到 packages/pi-agent-server/dist/。
+#      只跑 electron:build 的后果：打包后的 app 里没有 Pi 子进程，
+#      运行时抛 "piServerPath not configured. Cannot spawn Pi subprocess."
+#      （v0.16.2 的 Intel 版就是这么坏的，已解包实测确认 app 内 0 个 pi-agent-server 文件）
+#      必须用包自带的 `bun run build`（build.ts）来构建：它会做源码重写 + 校验，
+#      产出 index.js / image-resize-worker.js / photon_rs_bg.wasm 三个文件，缺一不可。
+#
+#   2) 必须自己下载 uv 放进 apps/electron/resources/bin/darwin-x64/uv
+#      （上游 downloadUv()）。缺失时打包态下 Python 文档工具
+#      （pdf/docx/xlsx/pptx/markitdown/img/ical）会抛
+#      "Python runtime unavailable in packaged app"。
+#
+#   3) 交叉架构：runner 是 arm64，SDK 原生二进制 / bun / uv 都要显式取 x64 版本。
+# ============================================================
+
 on:
   workflow_dispatch:
+    inputs:
+      force:
+        description: "已有同版本 Release 时也强制重新构建"
+        type: boolean
+        default: true
   push:
     tags:
       - 'v*'
 
+permissions:
+  contents: write
+
 concurrency:
   group: build-macos-x64-${{ github.ref }}
-  cancel-in-progress: true
-
-permissions:
-  contents: write  # publish the built DMG/ZIP to a GitHub Release
+  # false = 排队等待，不掐掉正在跑的 40-90 分钟构建
+  cancel-in-progress: false
 
 jobs:
   build-macos-x64:
-    runs-on: macos-latest  # arm64 runner; cross-compile x64 via electron-builder --x64
+    runs-on: macos-latest  # arm64 runner；用 electron-builder --x64 交叉打包
     timeout-minutes: 90
     env:
-      # macos-latest caps the V8 heap at ~2GB; the vite renderer build
-      # (Pages v0.13+ ships a much larger dependency graph) OOMs without more.
+      # macos-latest 默认 V8 堆 ~2GB，vite renderer 构建会 OOM
       NODE_OPTIONS: "--max-old-space-size=6144"
+      # 与上游 scripts/build/common.ts 保持一致
+      BUN_VERSION: "bun-v1.3.9"
+      UV_VERSION: "0.10.6"
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_type == 'tag' && github.ref || 'main' }}
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.3.9"
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
-
-      # ============================================================
-      # Official build-dmg.sh steps (adapted for CI cross-compilation)
-      # ============================================================
-
       - name: Clean previous build artifacts
         run: |
+          set -euo pipefail
           ELECTRON_DIR="apps/electron"
           rm -rf "$ELECTRON_DIR/vendor"
           rm -rf "$ELECTRON_DIR/node_modules/@anthropic-ai"
           rm -rf "$ELECTRON_DIR/packages"
           rm -rf "$ELECTRON_DIR/release"
+          rm -rf "$ELECTRON_DIR/resources/pi-agent-server"
+          rm -rf "$ELECTRON_DIR/resources/bin/darwin-x64"
+          rm -rf packages/pi-agent-server/dist
 
       - name: Install dependencies
         run: bun install
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # ------------------------------------------------------------
+      # 运行时依赖（全部 x64）
+      # ------------------------------------------------------------
+
       - name: Download Bun vendor binary (darwin-x64)
         run: |
+          set -euo pipefail
           echo "=== Downloading Bun vendor binary ==="
           ELECTRON_DIR="apps/electron"
-          BUN_VERSION="bun-v1.3.9"
           BUN_DOWNLOAD="bun-darwin-x64"
 
           mkdir -p "$ELECTRON_DIR/vendor/bun"
           TEMP_DIR=$(mktemp -d)
 
-          # Download binary and checksums
-          curl -fSL "https://github.com/oven-sh/bun/releases/download/${BUN_VERSION}/${BUN_DOWNLOAD}.zip" \
+          curl -fSL --retry 3 "https://github.com/oven-sh/bun/releases/download/${BUN_VERSION}/${BUN_DOWNLOAD}.zip" \
             -o "$TEMP_DIR/${BUN_DOWNLOAD}.zip"
-          curl -fSL "https://github.com/oven-sh/bun/releases/download/${BUN_VERSION}/SHASUMS256.txt" \
+          curl -fSL --retry 3 "https://github.com/oven-sh/bun/releases/download/${BUN_VERSION}/SHASUMS256.txt" \
             -o "$TEMP_DIR/SHASUMS256.txt"
 
-          # Verify checksum
           echo "Verifying checksum..."
           cd "$TEMP_DIR"
           grep "${BUN_DOWNLOAD}.zip" SHASUMS256.txt | shasum -a 256 -c -
           cd - > /dev/null
 
-          # Extract and install
           unzip -o "$TEMP_DIR/${BUN_DOWNLOAD}.zip" -d "$TEMP_DIR"
           cp "$TEMP_DIR/${BUN_DOWNLOAD}/bun" "$ELECTRON_DIR/vendor/bun/"
           chmod +x "$ELECTRON_DIR/vendor/bun/bun"
           rm -rf "$TEMP_DIR"
 
           echo "  Bun binary: $(ls -lh "$ELECTRON_DIR/vendor/bun/bun" | awk '{print $5}')"
+          lipo -archs "$ELECTRON_DIR/vendor/bun/bun"
+
+      # 上游 downloadUv() 的等价实现：打包态不允许从 PATH 找 uv，必须随包分发
+      - name: Download bundled uv (darwin-x64)
+        run: |
+          set -euo pipefail
+          echo "=== Downloading uv ${UV_VERSION} (darwin-x64) ==="
+          ELECTRON_DIR="apps/electron"
+          UV_ASSET="uv-x86_64-apple-darwin.tar.gz"
+          UV_BASE="https://github.com/astral-sh/uv/releases/download/${UV_VERSION}"
+          TARGET_DIR="$ELECTRON_DIR/resources/bin/darwin-x64"
+          TARGET="$TARGET_DIR/uv"
+
+          mkdir -p "$TARGET_DIR"
+          TEMP_DIR=$(mktemp -d)
+
+          curl -fSL --retry 3 -o "$TEMP_DIR/$UV_ASSET" "$UV_BASE/$UV_ASSET"
+          curl -fSL --retry 3 -o "$TEMP_DIR/$UV_ASSET.sha256" "$UV_BASE/$UV_ASSET.sha256"
+
+          EXPECTED=$(grep -oE '[a-fA-F0-9]{64}' "$TEMP_DIR/$UV_ASSET.sha256" | head -1)
+          ACTUAL=$(shasum -a 256 "$TEMP_DIR/$UV_ASSET" | awk '{print $1}')
+          if [ -z "$EXPECTED" ] || [ "$EXPECTED" != "$ACTUAL" ]; then
+            echo "::error::uv checksum mismatch (expected=$EXPECTED actual=$ACTUAL)"
+            exit 1
+          fi
+          echo "  uv checksum verified: $ACTUAL"
+
+          mkdir -p "$TEMP_DIR/extract"
+          tar -xzf "$TEMP_DIR/$UV_ASSET" -C "$TEMP_DIR/extract"
+          UV_BIN=$(find "$TEMP_DIR/extract" -type f -name uv | head -1)
+          if [ -z "$UV_BIN" ]; then
+            echo "::error::uv binary not found in archive"
+            exit 1
+          fi
+          cp "$UV_BIN" "$TARGET"
+          chmod +x "$TARGET"
+          rm -rf "$TEMP_DIR"
+
+          echo "  uv: $(ls -lh "$TARGET" | awk '{print $5}')  arch=$(lipo -archs "$TARGET")"
+
+      # ------------------------------------------------------------
+      # SDK / ripgrep / interceptor（照搬上游 build-dmg.sh，交叉取 x64）
+      # ------------------------------------------------------------
 
       - name: Prepare SDK and dependencies for Electron
         run: |
+          set -euo pipefail
           echo "=== Preparing SDK and dependencies ==="
           ELECTRON_DIR="apps/electron"
           ROOT_DIR="."
 
-          # Helper: require path exists or fail
           require_path() {
-            local path="$1"
-            local desc="$2"
-            local hint="$3"
+            local path="$1"; local desc="$2"; local hint="$3"
             if [ ! -e "$path" ]; then
-              echo "ERROR: $desc not found at $path"
+              echo "::error::$desc not found at $path"
               [ -n "$hint" ] && echo "$hint"
               exit 1
             fi
           }
 
-          # 1. Copy SDK core
+          # 1. SDK core
           SDK_SOURCE="$ROOT_DIR/node_modules/@anthropic-ai/claude-agent-sdk"
           require_path "$SDK_SOURCE" "SDK core" "Run 'bun install' from the repository root first."
           echo "Copying SDK core..."
@@ -107,8 +183,7 @@ jobs:
           rm -rf "$ELECTRON_DIR/node_modules/@anthropic-ai/claude-agent-sdk"
           cp -r "$SDK_SOURCE" "$ELECTRON_DIR/node_modules/@anthropic-ai/"
 
-          # 2. Copy/resolve SDK binary for x64
-          # On arm64 runner, the x64 binary won't be in node_modules, so fetch it
+          # 2. x64 原生二进制（arm64 runner 上 node_modules 里没有，跨架构从 npm 取）
           SDK_BIN_PKG="claude-agent-sdk-darwin-x64"
           SDK_BIN_SOURCE="$ROOT_DIR/node_modules/@anthropic-ai/$SDK_BIN_PKG"
           if [ ! -d "$SDK_BIN_SOURCE" ]; then
@@ -134,15 +209,14 @@ jobs:
           cp -r "$SDK_BIN_SOURCE/." "$ALIAS_DEST/"
           chmod +x "$ALIAS_DEST/claude"
 
-          # Sanity check: binary should be ~210 MB
           BIN_SIZE=$(stat -f%z "$ALIAS_DEST/claude" 2>/dev/null || stat -c%s "$ALIAS_DEST/claude")
           if [ "$BIN_SIZE" -lt 50000000 ]; then
-            echo "ERROR: claude binary is only $BIN_SIZE bytes (expected ~210 MB)"
+            echo "::error::claude binary is only $BIN_SIZE bytes (expected ~210 MB)"
             exit 1
           fi
-          echo "  Native binary: $((BIN_SIZE / 1024 / 1024)) MB"
+          echo "  Native binary: $((BIN_SIZE / 1024 / 1024)) MB  arch=$(lipo -archs "$ALIAS_DEST/claude")"
 
-          # 3. Copy ripgrep
+          # 3. ripgrep
           RG_SOURCE="$ROOT_DIR/node_modules/@vscode/ripgrep"
           require_path "$RG_SOURCE" "@vscode/ripgrep" "Run 'bun install' and 'bun pm trust @vscode/ripgrep' first."
           require_path "$RG_SOURCE/bin/rg" "ripgrep binary" "@vscode/ripgrep postinstall did not run."
@@ -151,7 +225,7 @@ jobs:
           rm -rf "$ELECTRON_DIR/node_modules/@vscode/ripgrep"
           cp -r "$RG_SOURCE" "$ELECTRON_DIR/node_modules/@vscode/"
 
-          # 4. Copy interceptor sources (for Pi subprocess)
+          # 4. interceptor 源码（Pi 子进程 --require 用）
           INTERCEPTOR_SOURCE="$ROOT_DIR/packages/shared/src/unified-network-interceptor.ts"
           require_path "$INTERCEPTOR_SOURCE" "Interceptor" "Ensure packages/shared/src/unified-network-interceptor.ts exists."
           echo "Copying interceptor (for Pi subprocess)..."
@@ -165,35 +239,54 @@ jobs:
 
           echo "=== SDK preparation complete ==="
 
-      - name: Build WhatsApp worker
-        run: |
-          echo "=== Building WhatsApp worker ==="
-          if [ -f "scripts/build-wa-worker.ts" ]; then
-            bun run build:wa-worker
-            echo "  WhatsApp worker built OK"
-          else
-            echo "  WARNING: build-wa-worker.ts not found, skipping"
-          fi
-          # Verify the output exists
-          if [ -f "packages/messaging-whatsapp-worker/dist/worker.cjs" ]; then
-            echo "  worker.cjs: $(ls -lh packages/messaging-whatsapp-worker/dist/worker.cjs | awk '{print $5}')"
-          else
-            echo "  WARNING: worker.cjs not found after build"
-          fi
+      # ------------------------------------------------------------
+      # 应用构建
+      # ------------------------------------------------------------
 
       - name: Build Electron app (official pipeline)
-        # Mirrors `bun run electron:build` at the end of build-dmg.sh:
-        #   main (incl. Crafty native host + pi-agent-server bundle)
-        #   preload -> renderer -> resources -> assets
-        # NODE_OPTIONS is set job-wide because the vite renderer build OOMs
-        # at the default ~2GB V8 heap on macos-latest runners.
+        # 等价于上游 build-dmg.sh 末尾的 `bun run electron:build`：
+        #   main（含 Crafty native host / pi-agent-server bundle / WhatsApp worker）
+        #   → preload → renderer → resources → assets
         run: bun run electron:build
 
+      # ============================================================
+      # 关键修复 1：把 Pi 子进程 bundle 放进打包资源
+      # ============================================================
+      - name: Build and stage Pi agent server
+        run: |
+          set -euo pipefail
+          echo "=== Building Pi agent server (packages/pi-agent-server/build.ts) ==="
+          bun run server:build:subprocess
+
+          SRC="packages/pi-agent-server/dist"
+          DEST="apps/electron/resources/pi-agent-server"
+          rm -rf "$DEST"
+          mkdir -p "$DEST"
+          cp -R "$SRC/." "$DEST/"
+
+          echo "=== Staged Pi agent server ==="
+          ls -lh "$DEST"
+          for f in index.js image-resize-worker.js photon_rs_bg.wasm; do
+            if [ ! -s "$DEST/$f" ]; then
+              echo "::error::Pi agent server bundle incomplete — missing $f"
+              exit 1
+            fi
+          done
+          echo "  Pi agent server OK (3/3 files)"
+
+      - name: Verify WhatsApp worker
+        run: |
+          set -euo pipefail
+          WORKER="packages/messaging-whatsapp-worker/dist/worker.cjs"
+          if [ -s "$WORKER" ]; then
+            echo "  worker.cjs: $(ls -lh "$WORKER" | awk '{print $5}')"
+          else
+            echo "::warning::worker.cjs not found — WhatsApp 集成不可用（不影响主流程）"
+          fi
+
       - name: Restrict mac targets to x64
-        # Upstream electron-builder.yml lists only arm64 under mac.target. The CLI
-        # `--x64` flag *adds* x64 to that list instead of replacing it, so both
-        # architectures get packaged (wasting ~5 min). Rewrite the arch list.
-        # Non-fatal: if the upstream file shape changes, fall back to both arches.
+        # 上游 electron-builder.yml 的 mac.target 只列 arm64；CLI 的 --x64 是"追加"而不是"替换"，
+        # 不改会同时打两个架构（多花 ~5 分钟）。改不动就退回双架构，不让构建失败。
         run: |
           python3 - <<'PY' || echo "WARN: could not rewrite mac targets — building both arches"
           p = "apps/electron/electron-builder.yml"
@@ -212,59 +305,165 @@ jobs:
       - name: Package with electron-builder
         run: |
           cd apps/electron
-          npx electron-builder --config electron-builder.yml --mac --x64
+          npx electron-builder --config electron-builder.yml --mac --x64 --publish never
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: false
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # ============================================================
+      # 关键修复 2：打包后自检 —— 缺任何关键文件直接判构建失败，
+      # 绝不再发一个"装上跑不起来"的包
+      # ============================================================
+      - name: Verify packaged app (files + arch + Pi smoke test)
+        run: |
+          set -uo pipefail
+          APP="apps/electron/release/mac/Craft Agents.app"
+          if [ ! -d "$APP" ]; then
+            echo "::error::packaged app not found at $APP"
+            ls -la apps/electron/release/ || true
+            exit 1
+          fi
+          RES="$APP/Contents/Resources/app"
+          FAIL=0
+
+          check() {
+            if [ -e "$1" ]; then
+              echo "  ok       $1"
+            else
+              echo "  MISSING  $1"
+              FAIL=1
+            fi
+          }
+
+          echo "=== required files ==="
+          check "$RES/resources/pi-agent-server/index.js"
+          check "$RES/resources/pi-agent-server/image-resize-worker.js"
+          check "$RES/resources/pi-agent-server/photon_rs_bg.wasm"
+          check "$RES/resources/bin/darwin-x64/uv"
+          check "$RES/vendor/bun/bun"
+          check "$RES/node_modules/@anthropic-ai/claude-agent-sdk-binary/claude"
+          check "$RES/node_modules/@vscode/ripgrep/bin/rg"
+          check "$RES/dist/main.cjs"
+          check "$RES/dist/interceptor.cjs"
+          check "$RES/dist/native/crafty-input.node"
+          check "$RES/packages/shared/src/unified-network-interceptor.ts"
+
+          echo "=== architecture ==="
+          for bin in "$APP/Contents/MacOS/Craft Agents" \
+                     "$RES/vendor/bun/bun" \
+                     "$RES/resources/bin/darwin-x64/uv" \
+                     "$RES/node_modules/@anthropic-ai/claude-agent-sdk-binary/claude"; do
+            if [ -f "$bin" ]; then
+              ARCHS=$(lipo -archs "$bin" 2>/dev/null || echo "?")
+              echo "  $(basename "$bin"): $ARCHS"
+              case "$ARCHS" in
+                *x86_64*) ;;
+                *) echo "  ::error::not an x86_64 binary: $bin ($ARCHS)"; FAIL=1 ;;
+              esac
+            fi
+          done
+
+          echo "=== Pi subprocess smoke test ==="
+          BUN="$RES/vendor/bun/bun"
+          PI="$RES/resources/pi-agent-server/index.js"
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            ( tail -f /dev/null | arch -x86_64 "$BUN" "$PI" ) > /tmp/pi-smoke.log 2>&1 &
+            sleep 20
+            if pgrep -f "pi-agent-server/index.js" >/dev/null 2>&1; then
+              echo "  ok       pi-agent-server 起来了并保持运行（x86_64 bun）"
+            else
+              echo "  pi-agent-server 提前退出，日志："
+              head -40 /tmp/pi-smoke.log || true
+              if grep -qiE "cannot find module|module not found|ERR_MODULE_NOT_FOUND" /tmp/pi-smoke.log; then
+                echo "  ::error::Pi bundle 缺运行时依赖"
+                FAIL=1
+              else
+                echo "  ::warning::提前退出但没有模块解析错误（可能是等不到 stdin 初始化指令）"
+              fi
+            fi
+            pkill -f "pi-agent-server/index.js" >/dev/null 2>&1 || true
+          else
+            echo "  ::warning::runner 没有 Rosetta，跳过 x86_64 冒烟测试"
+          fi
+
+          if [ "$FAIL" != "0" ]; then
+            echo "::error::打包自检未通过，拒绝发布"
+            exit 1
+          fi
+          echo "=== 打包自检通过 ==="
+
       - name: Verify build output
         run: |
+          set -euo pipefail
           echo "=== Build Artifacts ==="
           ls -lh apps/electron/release/
-          echo ""
-          # Verify DMG exists and has reasonable size
           DMG="apps/electron/release/Craft-Agents-x64.dmg"
-          if [ -f "$DMG" ]; then
-            DMG_SIZE=$(stat -f%z "$DMG" 2>/dev/null || stat -c%s "$DMG")
-            echo "DMG size: $((DMG_SIZE / 1024 / 1024)) MB"
-            if [ "$DMG_SIZE" -lt 50000000 ]; then
-              echo "WARNING: DMG seems too small (< 50 MB), something may be wrong"
-            fi
-          else
-            echo "ERROR: DMG not found!"
+          if [ ! -f "$DMG" ]; then
+            echo "::error::DMG not found!"
+            exit 1
+          fi
+          DMG_SIZE=$(stat -f%z "$DMG" 2>/dev/null || stat -c%s "$DMG")
+          echo "DMG size: $((DMG_SIZE / 1024 / 1024)) MB"
+          if [ "$DMG_SIZE" -lt 50000000 ]; then
+            echo "::error::DMG 太小（< 50 MB），构建可能不完整"
             exit 1
           fi
 
-      - name: Upload DMG
+      # ------------------------------------------------------------
+      # 发布
+      # ------------------------------------------------------------
+      - name: Publish to GitHub Release
+        # Actions artifact 走 Azure Blob，部分网络只有个位数 KB/s；
+        # Release 资产可被 gh 镜像代理到 20+ MB/s，且免登录。
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./apps/electron/package.json').version")
+          # NB: tag 不能以 "v" 开头，否则会命中上面的 push: tags: v* 触发器，形成死循环
+          TAG="x64-v${VERSION}"
+          SHA=$(git rev-parse HEAD)
+          echo "Publishing to release $TAG (commit $SHA)"
+
+          cd apps/electron/release
+          shasum -a 256 Craft-Agents-x64.dmg | tee Craft-Agents-x64.dmg.sha256
+          if [ -f Craft-Agents-x64.zip ]; then
+            shasum -a 256 Craft-Agents-x64.zip | tee Craft-Agents-x64.zip.sha256
+          fi
+          cd - > /dev/null
+
+          NOTES=$(printf 'macOS Intel (x64) 未签名构建，上游 v%s（commit %s）。\n\n与上游 v%s 的差异仅 .github/workflows/build-macos-x64.yml。\n已包含：pi-agent-server 子进程、随包 uv、x64 claude SDK / bun / ripgrep。\n\n首次启动若被 Gatekeeper 拦截：右键 App → 打开，或 `xattr -cr "/Applications/Craft Agents.app"`。\n\n构建 Run: https://github.com/%s/actions/runs/%s\n' \
+            "$VERSION" "$SHA" "$VERSION" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "Craft Agents $TAG (Intel)" --notes "$NOTES"
+          else
+            gh release create "$TAG" --target "$SHA" \
+              --title "Craft Agents $TAG (Intel)" --notes "$NOTES"
+          fi
+
+          ASSETS=(apps/electron/release/Craft-Agents-x64.dmg apps/electron/release/Craft-Agents-x64.dmg.sha256)
+          [ -f apps/electron/release/Craft-Agents-x64.zip ] && ASSETS+=(apps/electron/release/Craft-Agents-x64.zip)
+          [ -f apps/electron/release/Craft-Agents-x64.zip.sha256 ] && ASSETS+=(apps/electron/release/Craft-Agents-x64.zip.sha256)
+          gh release upload "$TAG" "${ASSETS[@]}" --clobber
+
+          echo ""
+          echo "=== Release 资产 ==="
+          gh release view "$TAG" --json assets -q '.assets[] | "\(.name)  \(.size)  \(.digest)"'
+          echo ""
+          echo "免登录直链："
+          echo "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/Craft-Agents-x64.dmg"
+
+      - name: Upload DMG artifact
         uses: actions/upload-artifact@v4
         with:
           name: Craft-Agents-x64-dmg
           path: apps/electron/release/Craft-Agents-x64.dmg
           if-no-files-found: error
 
-      - name: Upload ZIP
+      - name: Upload ZIP artifact
         uses: actions/upload-artifact@v4
         with:
           name: Craft-Agents-x64-zip
           path: apps/electron/release/Craft-Agents-x64.zip
           if-no-files-found: warn
-
-      - name: Publish to GitHub Release
-        # Actions artifacts are served from Azure Blob, which crawls at single-digit
-        # KB/s on some networks. Release assets come from a CDN that mirrors such as
-        # gh-proxy.com proxy at 20+ MB/s — that is the download path actually used.
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          # NB: tag must NOT start with "v" — that would match the `push: tags: v*`
-          # trigger above and re-trigger this workflow in a loop.
-          TAG="x64-v$(jq -r .version apps/electron/package.json)"
-          echo "Publishing to release $TAG"
-          gh release view "$TAG" >/dev/null 2>&1 || \
-            gh release create "$TAG" \
-              --title "Craft Agents $TAG (Intel)" \
-              --notes "Unsigned Intel (x64) macOS build of craft-agents-oss @ ${{ github.sha }}"
-          gh release upload "$TAG" \
-            apps/electron/release/Craft-Agents-x64.dmg \
-            apps/electron/release/Craft-Agents-x64.zip \
-            --clobber
