@@ -459,6 +459,31 @@ jobs:
           fi
           echo "=== 打包自检通过 ==="
 
+      # 运行时实测：Pi JSONL 握手 + 真正启动打包后的 App
+      - name: Runtime test (Pi handshake + launch app)
+        run: |
+          set -uo pipefail
+          APP="apps/electron/release/mac/Craft Agents.app"
+          RES="$APP/Contents/Resources/app"
+          FAIL=0
+          echo "=== Pi init -> ready handshake ==="
+          TMPW=$(mktemp -d)
+          INIT=$(printf type:init "$TMPW" "$TMPW" "$TMPW" "$TMPW" "$TMPW" "$TMPW")
+          ( echo "$INIT"; sleep 25 ) | "$RES/vendor/bun/bun" "$RES/resources/pi-agent-server/index.js" > /tmp/pi-out.log 2>/tmp/pi-err.log &
+          sleep 30
+          cat /tmp/pi-out.log | head -5; tail -20 /tmp/pi-err.log
+          if grep -q type:ready /tmp/pi-out.log; then echo "  ok  Pi 握手成功（ready）"; else echo "::error::Pi 未返回 ready"; FAIL=1; fi
+          echo "=== Launch packaged app ==="
+          export CRAFT_CONFIG_DIR=$(mktemp -d)
+          "$APP/Contents/MacOS/Craft Agents" > /tmp/app.log 2>&1 &
+          APID=$!
+          sleep 45
+          if kill -0 $APID 2>/dev/null; then echo "  ok  App 运行 45s 未崩溃"; else echo "::error::App 启动后退出"; FAIL=1; fi
+          tail -60 /tmp/app.log
+          if grep -qiE "piServerPath not configured|Cannot spawn Pi" /tmp/app.log; then echo "::error::出现 piServerPath 错误"; FAIL=1; fi
+          kill $APID 2>/dev/null || true
+          exit $FAIL
+
       - name: Verify build output
         run: |
           set -euo pipefail
