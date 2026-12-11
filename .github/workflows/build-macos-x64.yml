@@ -468,11 +468,12 @@ jobs:
           FAIL=0
           echo "=== Pi init -> ready handshake ==="
           TMPW=$(mktemp -d)
-          INIT=$(printf type:init "$TMPW" "$TMPW" "$TMPW" "$TMPW" "$TMPW" "$TMPW")
+          INIT=$(jq -nc --arg d "$TMPW" '{type:"init",apiKey:"sk-test",model:"claude-sonnet-4-5",cwd:$d,thinkingLevel:"off",workspaceRootPath:$d,sessionId:"smoke",sessionPath:($d+"/s"),workingDirectory:$d,plansFolderPath:($d+"/plans"),agentDir:($d+"/agent")}')
+          echo "init: $INIT"
           ( echo "$INIT"; sleep 25 ) | "$RES/vendor/bun/bun" "$RES/resources/pi-agent-server/index.js" > /tmp/pi-out.log 2>/tmp/pi-err.log &
           sleep 30
           cat /tmp/pi-out.log | head -5; tail -20 /tmp/pi-err.log
-          if grep -q type:ready /tmp/pi-out.log; then echo "  ok  Pi 握手成功（ready）"; else echo "::error::Pi 未返回 ready"; FAIL=1; fi
+          if grep -q '"type":"ready"' /tmp/pi-out.log; then echo "  ok  Pi 握手成功（ready）"; else echo "::error::Pi 未返回 ready"; FAIL=1; fi
           echo "=== Launch packaged app ==="
           export CRAFT_CONFIG_DIR=$(mktemp -d)
           "$APP/Contents/MacOS/Craft Agents" > /tmp/app.log 2>&1 &
